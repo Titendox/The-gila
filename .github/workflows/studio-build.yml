@@ -128,6 +128,19 @@ jobs:
         run: |
           set -e
           cd work
+
+          # Accept Android SDK licenses & install required NDK automatically
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            NDK_VER=$(grep -rhE 'ndkVersion\s*[= ]' . --include='*.gradle*' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+            if [ -n "$NDK_VER" ] && [ ! -d "$SDK_ROOT/ndk/$NDK_VER" ]; then
+              echo "=== Menginstall NDK $NDK_VER ==="
+              yes | "$SDKMANAGER" "ndk;$NDK_VER"
+            fi
+          fi
+
           TASK="assembleDebug"
           [ "$BUILD_TYPE" = "release" ] && TASK="assembleRelease"
 
