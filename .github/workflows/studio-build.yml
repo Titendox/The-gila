@@ -107,12 +107,12 @@ jobs:
       # ========================================================================
       # MODE A: ANDROID STUDIO / GRADLE PENUH
       # ========================================================================
-      - name: Setup JDK 17 (Gradle Android Studio)
+      - name: Setup JDK 21 (Gradle Android Studio)
         if: env.HAS_GRADLE == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
-          java-version: "17"
+          java-version: "21"
 
       - name: Setup Gradle Cache (Android Studio)
         if: env.HAS_GRADLE == 'true'
