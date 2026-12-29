@@ -1,0 +1,565 @@
+name: Studio Apps Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "ID Build sementara"
+        required: true
+        type: string
+      lang:
+        description: "Mode build (auto, gradle, java, kotlin, c, cpp, cs)"
+        required: false
+        default: "auto"
+        type: string
+      build_type:
+        description: "debug atau release"
+        required: false
+        default: "debug"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch build
+        uses: actions/checkout@v4
+
+      - name: Ekstrak project & deteksi mode (Hybrid / Gradle AS / C#)
+        run: |
+          set -e
+          mkdir -p work out
+          unzip -o payload/project.zip -d work
+          find work -exec touch {} +
+
+          echo "=== Struktur Project ==="
+          find work -maxdepth 4 -type f | sort
+
+          APP_NAME=$(jq -r '.name // "StudioApp"' work/studio.json 2>/dev/null || echo "StudioApp")
+          APP_PKG=$(jq -r '.package // "com.etr.studioapp"' work/studio.json 2>/dev/null || echo "com.etr.studioapp")
+          VER_CODE=$(jq -r '.versionCode // 1' work/studio.json 2>/dev/null || echo "1")
+          VER_NAME=$(jq -r '.versionName // "1.0"' work/studio.json 2>/dev/null || echo "1.0")
+          MIN_SDK=$(jq -r '.minSdk // 24' work/studio.json 2>/dev/null || echo "24")
+          TARGET_SDK=$(jq -r '.targetSdk // 34' work/studio.json 2>/dev/null || echo "34")
+          NATIVE_MODE=$(jq -r '.nativeMode // "auto"' work/studio.json 2>/dev/null || echo "auto")
+          MAIN_ACTIVITY=$(jq -r '.mainActivity // ".MainActivity"' work/studio.json 2>/dev/null || echo ".MainActivity")
+          ORIENTATION=$(jq -r '.orientation // "unspecified"' work/studio.json 2>/dev/null || echo "unspecified")
+          HW_ACCEL=$(jq -r 'if .hardwareAccel == false then "false" else "true" end' work/studio.json 2>/dev/null || echo "true")
+          ABIS=$(jq -r '(.abis // ["arm64-v8a"]) | join(",")' work/studio.json 2>/dev/null || echo "arm64-v8a")
+
+          BUILD_TYPE="${{ inputs.build_type }}"
+          if [ -z "$BUILD_TYPE" ]; then
+            BUILD_TYPE=$(jq -r '.buildType // "debug"' work/studio.json 2>/dev/null || echo "debug")
+          fi
+
+          # Deteksi Android Studio / Gradle project
+          HAS_GRADLE="false"
+          if { [ -f work/settings.gradle ] || [ -f work/settings.gradle.kts ]; } && \
+             { [ -f work/app/build.gradle ] || [ -f work/app/build.gradle.kts ]; }; then
+            HAS_GRADLE="true"
+          fi
+
+          HAS_JAVA=$(find work -name "*.java" | grep -q . && echo "true" || echo "false")
+          HAS_KT=$(find work -name "*.kt" | grep -q . && echo "true" || echo "false")
+          HAS_C=$(find work -name "*.c" | grep -q . && echo "true" || echo "false")
+          HAS_CPP=$(find work \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) | grep -q . && echo "true" || echo "false")
+          HAS_CS=$(find work \( -name "*.cs" -o -name "*.csproj" \) | grep -q . && echo "true" || echo "false")
+          HAS_DEPS=$([ -f work/deps.txt ] && grep -vqE '^\s*(#|$)' work/deps.txt && echo "true" || echo "false")
+          HAS_JNI=$(grep -rnE "JNI_OnLoad|JNIEXPORT|Java_[A-Za-z0-9_]+" work --include="*.c" --include="*.cpp" --include="*.cc" --include="*.h" --include="*.hpp" >/dev/null 2>&1 && echo "true" || echo "false")
+
+          BUILD_HYBRID_ANDROID="false"
+          if [ "$HAS_GRADLE" = "false" ] && { [ "$HAS_JAVA" = "true" ] || [ "$HAS_KT" = "true" ] || [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; }; then
+            BUILD_HYBRID_ANDROID="true"
+          fi
+
+          if [ "$HAS_GRADLE" = "false" ] && [ "$BUILD_HYBRID_ANDROID" = "false" ] && [ "$HAS_CS" = "false" ]; then
+            echo "::error::Project Empty — belum ada file kode (.java, .kt, .c, .cpp, .cs) atau Gradle project."
+            exit 1
+          fi
+
+          {
+            echo "APP_NAME=$APP_NAME"
+            echo "APP_PKG=$APP_PKG"
+            echo "VER_CODE=$VER_CODE"
+            echo "VER_NAME=$VER_NAME"
+            echo "MIN_SDK=$MIN_SDK"
+            echo "TARGET_SDK=$TARGET_SDK"
+            echo "NATIVE_MODE=$NATIVE_MODE"
+            echo "MAIN_ACTIVITY=$MAIN_ACTIVITY"
+            echo "ORIENTATION=$ORIENTATION"
+            echo "HW_ACCEL=$HW_ACCEL"
+            echo "ABIS=$ABIS"
+            echo "BUILD_TYPE=$BUILD_TYPE"
+            echo "HAS_GRADLE=$HAS_GRADLE"
+            echo "HAS_JAVA=$HAS_JAVA"
+            echo "HAS_KT=$HAS_KT"
+            echo "HAS_C=$HAS_C"
+            echo "HAS_CPP=$HAS_CPP"
+            echo "HAS_CS=$HAS_CS"
+            echo "HAS_DEPS=$HAS_DEPS"
+            echo "HAS_JNI=$HAS_JNI"
+            echo "BUILD_HYBRID_ANDROID=$BUILD_HYBRID_ANDROID"
+          } >> "$GITHUB_ENV"
+
+          echo "=== Deteksi ==="
+          echo "GradleAS=$HAS_GRADLE | HybridAndroid=$BUILD_HYBRID_ANDROID | Java=$HAS_JAVA | Kotlin=$HAS_KT | C=$HAS_C | C++=$HAS_CPP | C#=$HAS_CS | Deps=$HAS_DEPS | JNI=$HAS_JNI"
+
+      # ========================================================================
+      # MODE A: ANDROID STUDIO / GRADLE PENUH
+      # ========================================================================
+      - name: Setup JDK 17 (Gradle Android Studio)
+        if: env.HAS_GRADLE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle Cache (Android Studio)
+        if: env.HAS_GRADLE == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android Studio Project (Gradle)
+        if: env.HAS_GRADLE == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.STUDIO_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.STUDIO_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.STUDIO_KEY_PASS }}
+        run: |
+          set -e
+          cd work
+          TASK="assembleDebug"
+          [ "$BUILD_TYPE" = "release" ] && TASK="assembleRelease"
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew "$TASK" --no-daemon --stacktrace
+          else
+            echo "gradlew tidak ditemukan — menggunakan gradle bawaan runner"
+            gradle "$TASK" --no-daemon --stacktrace
+          fi
+
+          APK_FOUND=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "::error::APK tidak ditemukan di app/build/outputs/apk"
+            exit 1
+          fi
+          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="StudioApp"
+          cp "$APK_FOUND" "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+          echo "=== GRADLE APK SIAP ==="
+          ls -lh "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+
+      # ========================================================================
+      # MODE B: HYBRID RINGAN (Java + Kotlin + C/C++ Multi-ABI + deps.txt)
+      # ========================================================================
+      - name: Cache Kotlin Compiler
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_KT == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/kotlinc_cache
+          key: kotlinc-1.9.24
+
+      - name: Cache Dependencies (deps.txt)
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_DEPS == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/studio_deps_cache
+          key: deps-${{ hashFiles('work/deps.txt') }}
+          restore-keys: |
+            deps-
+
+      - name: Unduh & Ekstrak Dependency (deps.txt -> JAR / AAR / Native .so)
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_DEPS == 'true'
+        run: |
+          set -e
+          mkdir -p work/libs apk_work/lib /tmp/studio_deps_cache
+          python3 - << 'PYEOF'
+          import os, re, shutil, urllib.request, zipfile
+
+          cache_dir = "/tmp/studio_deps_cache"
+          libs_dir = "work/libs"
+          jni_out = "apk_work/lib"
+
+          def download(url, dest):
+              req = urllib.request.Request(url, headers={"User-Agent": "StudioApps-Builder/1.0"})
+              with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+                  shutil.copyfileobj(r, f)
+
+          def extract_aar(aar_path, base_name):
+              jar_out = os.path.join(libs_dir, base_name + ".jar")
+              with zipfile.ZipFile(aar_path, "r") as z:
+                  if "classes.jar" in z.namelist():
+                      with z.open("classes.jar") as src, open(jar_out, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      print(f"  [AAR->JAR] {jar_out}")
+                  for name in z.namelist():
+                      if name.startswith("jni/") and name.endswith(".so"):
+                          rel = name[4:]
+                          target = os.path.join(jni_out, rel)
+                          os.makedirs(os.path.dirname(target), exist_ok=True)
+                          with z.open(name) as src, open(target, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                          print(f"  [AAR->SO]  {target}")
+
+          with open("work/deps.txt", "r", encoding="utf-8") as f:
+              lines = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+
+          repos = [
+              "https://repo1.maven.org/maven2",
+              "https://dl.google.com/dl/android/maven2",
+          ]
+
+          for dep in lines:
+              print(f"[DEP] Resolving: {dep}")
+              if dep.startswith("http://") or dep.startswith("https://"):
+                  fname = re.sub(r"[^A-Za-z0-9._-]", "_", dep.split("/")[-1].split("?")[0])
+                  cached = os.path.join(cache_dir, fname)
+                  if not os.path.exists(cached):
+                      download(dep, cached)
+                  if fname.lower().endswith(".aar"):
+                      extract_aar(cached, fname[:-4])
+                  else:
+                      shutil.copy2(cached, os.path.join(libs_dir, fname))
+                  continue
+
+              parts = dep.split(":")
+              if len(parts) < 3:
+                  print(f"  [SKIP] Format tidak valid: {dep}")
+                  continue
+              group, artifact, version = parts[0], parts[1], parts[2]
+              gpath = group.replace(".", "/")
+              found = False
+              for ext in ("jar", "aar"):
+                  fname = f"{artifact}-{version}.{ext}"
+                  cached = os.path.join(cache_dir, fname)
+                  if os.path.exists(cached):
+                      found = True
+                  else:
+                      for repo in repos:
+                          url = f"{repo}/{gpath}/{artifact}/{version}/{fname}"
+                          try:
+                              download(url, cached)
+                              found = True
+                              print(f"  [FETCHED] {url}")
+                              break
+                          except Exception:
+                              if os.path.exists(cached):
+                                  os.remove(cached)
+                  if found:
+                      if ext == "aar":
+                          extract_aar(cached, f"{artifact}-{version}")
+                      else:
+                          shutil.copy2(cached, os.path.join(libs_dir, fname))
+                      break
+              if not found:
+                  raise RuntimeError(f"Dependency tidak ditemukan: {dep}")
+          PYEOF
+
+      - name: Setup Android SDK, Build-Tools & NDK (Hybrid Android)
+        if: env.BUILD_HYBRID_ANDROID == 'true'
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+
+          PKGS="platforms;android-34 build-tools;34.0.0"
+          if [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; then
+            PKGS="$PKGS ndk;26.3.11579264"
+          fi
+          "$SDKMANAGER" $PKGS
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_NDK=$SDK_ROOT/ndk/26.3.11579264"
+            echo "BUILD_TOOLS=$SDK_ROOT/build-tools/34.0.0"
+            echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Kotlin Compiler (kotlinc)
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_KT == 'true'
+        run: |
+          set -e
+          mkdir -p /tmp/kotlinc_cache
+          if [ ! -f /tmp/kotlinc_cache/kotlinc/bin/kotlinc ]; then
+            curl -sL "https://github.com/JetBrains/kotlin/releases/download/v1.9.24/kotlin-compiler-1.9.24.zip" -o /tmp/kotlinc.zip
+            unzip -qo /tmp/kotlinc.zip -d /tmp/kotlinc_cache
+            rm -f /tmp/kotlinc.zip
+          fi
+          echo "/tmp/kotlinc_cache/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_STDLIB=/tmp/kotlinc_cache/kotlinc/lib/kotlin-stdlib.jar" >> "$GITHUB_ENV"
+
+      - name: Compile Native C/C++ (Multi-ABI + Game/GLES3 Flags)
+        if: env.BUILD_HYBRID_ANDROID == 'true' && (env.HAS_C == 'true' || env.HAS_CPP == 'true')
+        run: |
+          set -e
+          C_FILES=$(find work -name "*.c" | sort)
+          CPP_FILES=$(find work \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) | sort)
+
+          INC_FLAGS=""
+          for d in $(find work -type d \( -name "include" -o -name "inc" -o -name "src" -o -name "jni" -o -name "cpp" \)); do
+            INC_FLAGS="$INC_FLAGS -I$d"
+          done
+
+          MODE="$NATIVE_MODE"
+          if [ "$MODE" = "auto" ]; then
+            [ "$HAS_JNI" = "true" ] && MODE="jni" || MODE="exec"
+          fi
+
+          [ "$BUILD_TYPE" = "release" ] && OPT_FLAGS="-O3 -ffast-math -DNDEBUG" || OPT_FLAGS="-O2"
+          GAME_LIBS="-llog -landroid -lEGL -lGLESv3 -lOpenSLES -lm"
+
+          IFS=',' read -ra ABI_LIST <<< "$ABIS"
+          for ABI in "${ABI_LIST[@]}"; do
+            ABI=$(echo "$ABI" | xargs)
+            case "$ABI" in
+              arm64-v8a)   TRIPLE="aarch64-linux-android" ;;
+              armeabi-v7a) TRIPLE="armv7a-linux-androideabi" ;;
+              x86_64)      TRIPLE="x86_64-linux-android" ;;
+              *) echo "::warning::ABI tidak dikenal: $ABI"; continue ;;
+            esac
+            CC_A="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}${MIN_SDK}-clang"
+            CXX_A="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}${MIN_SDK}-clang++"
+            mkdir -p "apk_work/lib/$ABI"
+
+            if [ "$MODE" = "jni" ]; then
+              OUT_SO="apk_work/lib/$ABI/libappnative.so"
+              if [ -n "$CPP_FILES" ]; then
+                $CXX_A $OPT_FLAGS -std=c++17 -fPIC -shared -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES $GAME_LIBS -o "$OUT_SO"
+              else
+                $CC_A $OPT_FLAGS -fPIC -shared -Wall $INC_FLAGS $C_FILES $GAME_LIBS -o "$OUT_SO"
+              fi
+            else
+              OUT_SO="apk_work/lib/$ABI/libappbin.so"
+              if [ -n "$CPP_FILES" ]; then
+                $CXX_A $OPT_FLAGS -std=c++17 -fPIE -pie -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES -llog -lm -o "$OUT_SO"
+              else
+                $CC_A $OPT_FLAGS -fPIE -pie -Wall $INC_FLAGS $C_FILES -llog -lm -o "$OUT_SO"
+              fi
+            fi
+          done
+          ls -lh apk_work/lib/*/
+
+      - name: Compile Hybrid Kotlin + Java + Package & Sign APK
+        if: env.BUILD_HYBRID_ANDROID == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.STUDIO_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.STUDIO_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.STUDIO_KEY_PASS }}
+        run: |
+          set -e
+          PKG="$APP_PKG"
+          PKG_DIR=$(echo "$PKG" | tr '.' '/')
+          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="StudioApp"
+
+          XML_NAME=$(python3 -c 'import os, html; print(html.escape(os.environ.get("APP_NAME","StudioApp"), quote=True))')
+          JAVA_NAME=$(python3 -c 'import os, json; print(json.dumps(os.environ.get("APP_NAME","StudioApp"))[1:-1])')
+
+          mkdir -p apk_work/classes apk_work/dex apk_work/gen "apk_work/src/$PKG_DIR"
+
+          if [ -f work/AndroidManifest.xml ]; then
+            cp work/AndroidManifest.xml apk_work/AndroidManifest.xml
+          else
+            ORIENT_ATTR=""
+            if [ "$ORIENTATION" != "unspecified" ] && [ -n "$ORIENTATION" ]; then
+              ORIENT_ATTR="android:screenOrientation=\"$ORIENTATION\""
+            fi
+            cat > apk_work/AndroidManifest.xml << EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="$PKG"
+              android:versionCode="$VER_CODE"
+              android:versionName="$VER_NAME">
+              <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="$TARGET_SDK" />
+              <application
+                  android:label="$XML_NAME"
+                  android:hardwareAccelerated="$HW_ACCEL"
+                  android:extractNativeLibs="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name="$MAIN_ACTIVITY"
+                      $ORIENT_ATTR
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          fi
+
+          RES_ARGS=""
+          if [ -d work/res ] && find work/res -type f | grep -q .; then
+            "$BUILD_TOOLS/aapt2" compile --dir work/res -o apk_work/res.zip
+            RES_ARGS="apk_work/res.zip"
+          fi
+
+          ASSET_ARGS=""
+          if [ -d work/assets ] && find work/assets -type f | grep -q .; then
+            ASSET_ARGS="-A work/assets"
+          fi
+
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest apk_work/AndroidManifest.xml \
+            --java apk_work/gen \
+            -o apk_work/unsigned.apk \
+            --auto-add-overlay \
+            $ASSET_ARGS \
+            $RES_ARGS
+
+          CP="$ANDROID_JAR"
+          EXTRA_JARS=""
+          if [ -d work/libs ]; then
+            for j in $(find work/libs -name "*.jar" | sort); do
+              CP="$CP:$j"
+              EXTRA_JARS="$EXTRA_JARS $j"
+            done
+          fi
+          if [ "$HAS_KT" = "true" ] && [ -n "$KOTLIN_STDLIB" ]; then
+            CP="$CP:$KOTLIN_STDLIB"
+            EXTRA_JARS="$EXTRA_JARS $KOTLIN_STDLIB"
+          fi
+
+          JAVA_FILES=$(find work -name "*.java" | sort)
+          KT_FILES=$(find work -name "*.kt" | sort)
+          GEN_JAVA=$(find apk_work/gen -name "*.java" 2>/dev/null | sort || true)
+
+          if [ -z "$JAVA_FILES" ] && [ -z "$KT_FILES" ]; then
+            cat > "apk_work/src/$PKG_DIR/MainActivity.java" << EOF
+          package $PKG;
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+
+          public class MainActivity extends Activity implements Runnable {
+              private TextView tv;
+              private String resultText = "";
+              private volatile boolean done = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#1B1917"));
+                  tv = new TextView(this);
+                  tv.setTextColor(Color.parseColor("#EAE3D9"));
+                  tv.setTypeface(Typeface.MONOSPACE);
+                  tv.setTextSize(13f);
+                  tv.setPadding(36, 48, 36, 48);
+                  tv.setText("Menjalankan $JAVA_NAME...\\n");
+                  sv.addView(tv);
+                  setContentView(sv);
+                  new Thread(this).start();
+              }
+
+              @Override
+              public void run() {
+                  if (done) {
+                      tv.setText(resultText);
+                      return;
+                  }
+                  StringBuilder out = new StringBuilder();
+                  try {
+                      String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
+                      ProcessBuilder pb = new ProcessBuilder(bin);
+                      pb.redirectErrorStream(true);
+                      Process p = pb.start();
+                      BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      String line;
+                      while ((line = br.readLine()) != null) out.append(line).append("\\n");
+                      int code = p.waitFor();
+                      out.append("\\n[Exit code: ").append(code).append("]");
+                  } catch (Exception e) {
+                      out.append("\\n[ERROR] ").append(e.getMessage());
+                  }
+                  resultText = out.toString();
+                  done = true;
+                  runOnUiThread(this);
+              }
+          }
+          EOF
+            JAVA_FILES="apk_work/src/$PKG_DIR/MainActivity.java"
+          fi
+
+          if [ -n "$KT_FILES" ]; then
+            kotlinc -cp "$CP" -jvm-target 1.8 -d apk_work/classes $KT_FILES $JAVA_FILES $GEN_JAVA
+          fi
+
+          ALL_JAVA=$(echo "$JAVA_FILES $GEN_JAVA" | xargs)
+          if [ -n "$ALL_JAVA" ]; then
+            javac -source 8 -target 8 -cp "$CP:apk_work/classes" -d apk_work/classes $ALL_JAVA
+          fi
+
+          CLASS_FILES=$(find apk_work/classes -name "*.class")
+          DEX_MODE="--debug"
+          [ "$BUILD_TYPE" = "release" ] && DEX_MODE="--release"
+          "$BUILD_TOOLS/d8" $DEX_MODE --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output apk_work/dex $CLASS_FILES $EXTRA_JARS
+
+          cd apk_work
+          cp dex/classes*.dex .
+          zip -u unsigned.apk classes*.dex
+          if [ -d lib ] && find lib -name "*.so" | grep -q .; then
+            zip -0 -u unsigned.apk $(find lib -name "*.so")
+          fi
+          "$BUILD_TOOLS/zipalign" -p -f 4 unsigned.apk aligned.apk
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > studio.keystore
+            KS_FILE="studio.keystore"
+            KS_PASS="${KEYSTORE_PASS:-android}"
+            K_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+            K_PASS="${KEY_PASS:-android}"
+          else
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
+            KS_FILE="debug.keystore"
+            KS_PASS="android"
+            K_ALIAS="androiddebugkey"
+            K_PASS="android"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign --ks "$KS_FILE" --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" --ks-key-alias "$K_ALIAS" \
+            --out "../out/${SAFE_NAME}-${BUILD_TYPE}.apk" aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+
+      # ========================================================================
+      # MODE C: C# (.NET 8)
+      # ========================================================================
+      - name: Setup .NET 8 (C#)
+        if: env.HAS_CS == 'true' && env.HAS_GRADLE == 'false'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compile C# (.NET 8)
+        if: env.HAS_CS == 'true' && env.HAS_GRADLE == 'false'
+        run: |
+          set -e
+          cd work
+          CSPROJ=$(find . -maxdepth 3 -name "*.csproj" | head -n 1)
+          if [ -z "$CSPROJ" ]; then exit 0; fi
+          dotnet restore "$CSPROJ" --verbosity normal
+          dotnet build "$CSPROJ" -c Release --no-restore --verbosity normal
+          dotnet publish "$CSPROJ" -c Release --no-build -o ../out/cs_publish
+          DLL=$(find ../out/cs_publish -maxdepth 1 -name "*.dll" | head -n 1)
+          if [ -n "$DLL" ]; then dotnet "$DLL" || true; fi
+
+      - name: Upload Artifact Hasil Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-build-${{ inputs.build_id }}
+          path: out/
+          retention-days: 3
